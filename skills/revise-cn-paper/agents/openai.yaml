@@ -1,0 +1,4 @@
+interface:
+  display_name: "中文论文降重与 AIGC 复核"
+  short_description: "按学习通大雅报告定位原段，核实引用与证据，支持知网指标核录和同平台复检"
+  default_prompt: "请用 $revise-cn-paper 对照原稿和检测报告，分别处理相似与疑似 AIGC 段落，保留证据、引用和排版，列出待核实项。"
