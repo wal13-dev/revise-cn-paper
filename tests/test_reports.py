@@ -12,7 +12,7 @@ SCRIPTS = Path(__file__).resolve().parents[1] / "skills/revise-cn-paper/scripts"
 sys.path.insert(0, str(SCRIPTS))
 from daya import build_queue, collect, html_report, markdown, merge, parse, parts
 from daya_pdf import AI_COLORS, TOTAL_AI, TOTAL_SIM, parse_pdf, summary, table_rows
-from manuscript import Index, read_draft
+from manuscript import Index, queue_permissions, read_draft
 
 HTML = """
 <html><body>
@@ -90,6 +90,77 @@ class ReportTests(unittest.TestCase):
         self.assertEqual(mark["repeated"], 9)
         self.assertIn("虚构样例", mark["sources"][0])
         self.assertNotIn("比对来源", mark["context"])
+
+    def test_similarity_requires_source_check_before_an_overlapping_ai_edit(self):
+        sim, ai = self.base / "sim.pdf", self.base / "ai.pdf"
+        sim.write_bytes(similarity_pdf())
+        ai.write_bytes(make_pdf())
+        draft = self.base / "paper.txt"
+        text = "本次记录了借阅时间。第一次记录后检查借阅表。"
+        for suffix, status, ids in (
+            ("", "search", []),
+            ("\n参考文献\n[1] 无关的文章。", "search", []),
+            ("[2]\n参考文献\n[2] 虚构的记录方法。", "verify", [3]),
+        ):
+            with self.subTest(suffix=suffix):
+                draft.write_text(text + suffix, encoding="utf-8")
+                rows = read_draft(draft)
+                reports = collect([sim, ai], draft, rows=rows)
+                [check] = reports[0]["references"]["checks"]
+                self.assertEqual((check["status"], check["candidates"]), (status, ids))
+                queue = build_queue(reports, rows)
+                self.assertEqual(queue["review"], [])
+                [protected] = queue["protected"]
+                self.assertEqual(set(protected["marks"]), {"S1", "A1"})
+
+    def decline_case(self, suffix=""):
+        sim, ai, draft = self.base / "sim.html", self.base / "ai.pdf", self.base / "draft.txt"
+        sim.write_text(HTML.replace("green>", "red>"), encoding="utf-8")
+        ai.write_bytes(make_pdf())
+        draft.write_text("本次记录了借阅时间。第一次记录后检查借阅表。" + suffix, encoding="utf-8")
+        choice = {"mark": "S1", "id": 1, "before": read_draft(draft)[0]["text"],
+                  "decision": "不添加", "author_evidence": "作者的借阅日志记录了两次操作。"}
+        return sim, ai, draft, choice
+
+    def test_decline_with_author_evidence_releases_only_the_checked_passage(self):
+        sim, ai, draft, choice = self.decline_case()
+        rows = read_draft(draft)
+        reports = collect([sim, ai], draft, rows=rows)
+        self.assertFalse(queue_permissions(build_queue(reports, rows)))
+        reports = collect([sim, ai], draft, rows=rows, declined=[choice])
+        queue = build_queue(reports, rows)
+        [item] = queue["review"]
+        self.assertEqual(item["marks"], {"S1": "相似", "A1": "重度疑似"})
+        self.assertEqual(queue_permissions(queue), {1: choice["before"]})
+
+    def test_decline_rejects_unconfirmed_stale_or_protected_passages(self):
+        sim, ai, draft, choice = self.decline_case()
+        for change in ({"decision": "仅保留批注"}, {"decision": "继续"}, {"decision": "同意添加"},
+                       {"author_evidence": " "}, {"before": "旧版原文"}, {"id": 2}, {"mark": "S2"}):
+            with self.subTest(change=change), self.assertRaises(ValueError):
+                collect([sim, ai], draft, declined=[{**choice, **change}])
+        with self.assertRaises(ValueError):
+            collect([sim, ai], draft, declined=[choice, choice])
+        quoted = self.base / "quoted.pdf"
+        quoted.write_bytes(similarity_pdf())
+        with self.assertRaises(ValueError):
+            collect([quoted, ai], draft, declined=[choice])
+        for suffix in ("[1]\n参考文献\n[1] 虚构文献。", "\n本次记录了借阅时间。"):
+            sim, ai, draft, choice = self.decline_case(suffix)
+            with self.subTest(suffix=suffix), self.assertRaises(ValueError):
+                collect([sim, ai], draft, declined=[choice])
+
+    def test_each_similarity_in_same_paragraph_requires_its_own_decision(self):
+        sim, ai, draft, choice = self.decline_case()
+        rows = read_draft(draft)
+        html = sim.read_text(encoding="utf-8")
+        extra = html[html.index('<div class="similar_piece">'):html.index("<script>")]
+        extra = extra.replace("本次记录了借阅时间", "第一次记录后检查借阅表")
+        sim.write_text(html.replace("</body>", extra + "</body>"), encoding="utf-8")
+        partial = collect([sim, ai], draft, declined=[choice])
+        self.assertFalse(queue_permissions(build_queue(partial, rows)))
+        both = collect([sim, ai], draft, declined=[choice, {**choice, "mark": "S2"}])
+        self.assertEqual(queue_permissions(build_queue(both, rows)), {1: choice["before"]})
 
     def test_combined_html(self):
         [a] = collect([self.bundle()])
@@ -282,17 +353,58 @@ class ReportTests(unittest.TestCase):
         ]
         reports = collect([ai, path], self.base / "示例.docx", rows=rows)
         q = build_queue(reports, rows)
-        [item] = q["review"]
+        self.assertEqual(q["review"], [])
+        self.assertEqual({i["id"] for i in q["protected"]}, {1, 3})
+        item = next(i for i in q["protected"] if i["id"] == 3)
         self.assertEqual(item["before"], rows[1]["text"])
-        self.assertEqual(item["id"], 3)
+        self.assertIn("引用他人", item["protected"])
         self.assertEqual(item["marks"], {"A1": "重度疑似", "S1": "引用他人"})
         self.assertTrue(any("引" in s for s in item["checks"]))
         self.assertTrue(any("工具" in s for s in item["checks"]))
-        [protected] = q["protected"]
-        self.assertEqual(protected["id"], 1)
+        self.assertFalse(any("删去" in s for s in item["checks"]))
+        self.assertEqual(reports[0]["marks"][0]["location"]["protected"], [1, 3])
+        protected = next(i for i in q["protected"] if i["id"] == 1)
         self.assertEqual(protected["marks"], {"A1": "重度疑似"})
         self.assertEqual(q["unresolved"], [{"mark": "A2", "reason": "多处匹配"}])
         self.assertNotIn("文件名", markdown(reports, q))
+
+    def test_reference_holds_overlapping_aigc_even_when_location_is_uncertain(self):
+        rows = [{"id": 1, "text": "多次出现的文献原句。", "protected": ""},
+                {"id": 2, "text": "作者独立分析的段落。", "protected": ""},
+                {"id": 3, "text": "多次出现的文献原句。", "protected": ""}]
+        repeated = {"id": "S1", "level": "相似", "text": rows[0]["text"],
+                    "location": {"status": "多处匹配"}, "ambiguous": True,
+                    "pdf_candidates": [{"level": "相似"}, {"level": "引用他人"}]}
+        ai = {"id": "A1", "level": "重度疑似", "text": "".join(r["text"] for r in rows),
+              "location": {"status": "唯一匹配", "start": 1, "end": 3}}
+        for items in ([ai, repeated], [repeated, ai]):
+            queue = build_queue([{"marks": items}], rows)
+            self.assertEqual([r["id"] for r in queue["review"]], [2])
+            self.assertEqual([r["id"] for r in queue["protected"]], [1, 3])
+            self.assertEqual(queue["unresolved"][0]["mark"], "S1")
+
+    def test_html_never_overrules_a_citation(self):
+        draft = self.base / "示例.txt"
+        draft.write_text("本次记录了借阅时间。", encoding="utf8")
+        for tag in ("green", "red"):
+            src = self.base / "piece.html"
+            data = HTML if tag == "green" else HTML.replace("green>", "red>").replace(
+                "虚构样例", "虚构样例 是否引用： 是")
+            src.write_text(data, encoding="utf8")
+            reports = collect([src], draft)
+            q = build_queue(reports, read_draft(draft))
+            self.assertFalse(q["review"])
+            self.assertIn("保留待核", q["protected"][0]["protected"])
+
+    def test_self_citation_uses_pdf_legend(self):
+        for with_legend in (True, False):
+            with pymupdf.open(stream=similarity_pdf(), filetype="pdf") as pdf:
+                page = pdf[1]
+                page.insert_text((20, 100), "这里是一段引用文字。", color=(0, 128/255, 0), fontname="china-s")
+                if with_legend:
+                    page.insert_text((20, 280), "绿色文字表示自引", fontname="china-s")
+                r = parse_pdf(pdf.tobytes())
+            self.assertEqual("自引" in [m["level"] for m in r["marks"]], with_legend)
 
     def test_context_only_is_never_promoted_to_editable_highlight(self):
         html = self.base / "sample.html"

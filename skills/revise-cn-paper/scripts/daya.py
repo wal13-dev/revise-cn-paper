@@ -6,18 +6,22 @@ import html
 import json
 import re
 import sys
-from pathlib import Path
+from bisect import bisect_right
 from collections import defaultdict
+from pathlib import Path
 from zipfile import BadZipFile, ZipFile
 
 from bs4 import BeautifulSoup
 
 from daya_pdf import PCT, SIM_METRICS, TOTAL_AI, TOTAL_SIM, parse_pdf
-from manuscript import Index, normalize, read_draft
+from manuscript import Index, citation_reason, declined_for_revision, normalize, read_draft
+from references import audit_references, reference_summary
 
 MAX_BYTES = 64 * 1024**2
 SUPPORTED = (".pdf", ".html", ".htm")
-PRIORITY = {"相似": 0, "引用他人": 0, "重度疑似": 1, "轻度疑似": 2}
+PRIORITY = {"相似": 0, "引用他人": 0, "自引": 0, "重度疑似": 1, "轻度疑似": 2}
+QUOTED = {"引用他人", "自引"}
+PENDING = "查重片段，先核查出处"
 
 
 def parts(path):
@@ -78,6 +82,8 @@ def html_report(data):
                 "context": original.get_text().strip(), "exact_highlight": bool(snippets),
                 "section": "", "page": None, "sources": sources,
                 "repeated": int(count[1]) if count else None, "local_rate": rate[1] if rate else None}
+        if original.select_one("green, yellow"):
+            mark["check_legend"] = True
         if mark["text"]:
             report["marks"].append(mark)
     return report
@@ -160,13 +166,92 @@ def parse(path):
     return merge(groups)
 
 
-def collect(paths, draft=None, *, rows=None):
+def quote_reason(mark):
+    """An HTML source's ‘否’ never cancels a PDF or manuscript citation."""
+    if mark["level"] in QUOTED:
+        return "文献引用（" + mark["level"] + "）"
+    if any(p["level"] in QUOTED for p in mark.get("pdf_candidates", [])):
+        return "多处标色含引用，保留待核"
+    if any("是否引用:是" in normalize(s) for s in mark.get("sources", [])):
+        return "比对来源有引用，保留待核"
+    if mark.get("check_legend") and not mark.get("page"):
+        return "HTML 标色未核实引用类型，保留待核"
+    if mark.get("source_check") == "bibliography":
+        return "文后参考文献"
+    if mark.get("source_check") in ("verify", "locate", "search"):
+        return PENDING
+    return ""
+
+
+def apply_declines(reports, rows, declined):
+    """Resolve individual source checks only. Other marks can still lock the paragraph."""
+    if rows is None or not isinstance(declined, list) or not declined:
+        raise ValueError("请提供原稿和非空的“不添加”记录数组。")
+    paragraphs = {r["id"]: r for r in rows}
+    pending = {m["id"]: (m, check) for r in reports if r["kind"] == "similarity"
+               for m, check in zip(r["marks"], r["references"]["checks"])}
+    for record in declined:
+        key = record.get("mark") if isinstance(record, dict) else None
+        if not isinstance(key, str) or key not in pending:
+            raise ValueError("“不添加”记录中的查重标注无效或重复，请核对本轮报告。")
+        mark, check = pending.pop(key)
+        loc = mark["location"]
+        row = paragraphs.get(loc.get("start"))
+        if (mark["level"] != "相似" or check["status"] not in ("search", "verify")
+                or quote_reason(mark) != PENDING or loc.get("start") != loc.get("end")
+                or not row or row["protected"] or citation_reason(row["text"])):
+            raise ValueError(f"{key} 涉及引文、受保护内容或定位存疑，请保留并单独核对。")
+        if not declined_for_revision(record, key, row["id"], row["text"]):
+            raise ValueError(f"{key} 需核对段号、原文、明确的“不添加”选择和作者自写依据。")
+        mark["declined"] = record
+        mark["source_check"] = check["status"] = "declined"
+
+
+def citation_locks(reports, rows):
+    """Hold every plausible copy of a quoted span, even under an overlapping AIGC mark."""
+    locked = {}
+    index = None
+    for report in reports:
+        for mark in report["marks"]:
+            reason = quote_reason(mark)
+            if not reason:
+                continue
+            loc = mark.get("location", {})
+            if "start" in loc:
+                for r in rows:
+                    if loc["start"] <= r["id"] <= loc["end"]:
+                        locked[r["id"]] = reason
+                continue
+            # Multiple or short occurrences are unsuitable for edits. Protect every
+            # occurrence, including quotations split between adjacent paragraphs.
+            needle = normalize(mark["text"])
+            if not needle:
+                continue
+            if index is None:
+                index = Index(rows)
+            start = index.full.find(needle)
+            while start >= 0:
+                first = bisect_right(index.starts, start) - 1
+                last = bisect_right(index.starts, start + len(needle) - 1)
+                for r in index.rows[first:last]:
+                    locked[r["id"]] = reason
+                start = index.full.find(needle, start + 1)
+            for anchor in mark.get("anchors", []):
+                for r in rows:
+                    if anchor["start"] <= r["id"] <= anchor["end"]:
+                        locked[r["id"]] = reason
+    return locked
+
+
+def collect(paths, draft=None, *, rows=None, declined=None):
     reports = [parse(p) for p in paths]
     if len({r["kind"] for r in reports}) < len(reports):
         raise ValueError("每次每类报告只选一份，请把不同版本分开运行。")
     if any(len({r[k] for r in reports if r[k]}) > 1 for k in ("_name", "characters")):
         raise ValueError("两份报告的送检文件名或字符数不一致。请核对版本或分开运行。")
-    index = Index(rows if rows is not None else read_draft(draft)) if draft else None
+    if draft and rows is None:
+        rows = read_draft(draft)
+    index = Index(rows) if rows is not None else None
     for r in reports:
         if len(reports) > 1 and (not r["_name"] or not r["characters"]):
             r["warnings"].append("缺少版本信息，需确认两份报告对应同一稿件。")
@@ -187,6 +272,23 @@ def collect(paths, draft=None, *, rows=None):
         missing = [m["id"] for m in r["marks"] if m.get("location", {}).get("status", "").startswith("未匹配")]
         if missing:
             r["warnings"].append("以下标注未在原稿中完整找到，先核对版本和断行，不补写缺段：" + "、".join(missing))
+        if r["kind"] == "similarity":
+            if rows is None:
+                r["warnings"].append("未提供原稿。先核对送检版的文献表及引用，不能据此判定缺少来源。")
+            else:
+                r["references"] = audit_references(rows, r["marks"])
+                for mark, check in zip(r["marks"], r["references"]["checks"]):
+                    mark["source_check"] = check["status"]
+    if declined is not None:
+        apply_declines(reports, rows, declined)
+    if index:
+        locks = citation_locks(reports, rows)
+        for r in reports:
+            for mark in r["marks"]:
+                loc = mark["location"]
+                if "start" in loc:
+                    extra = {n for n in locks if loc["start"] <= n <= loc["end"]}
+                    loc["protected"] = sorted(set(loc["protected"]) | extra)
     return reports
 
 
@@ -198,6 +300,7 @@ def safe(value):
 def build_queue(reports, rows):
     """Join evidence by nonempty paragraph, keeping protected and uncertain items separate."""
     by_id, unresolved = {}, []
+    holds = citation_locks(reports, rows)
     for report in reports:
         for mark in report["marks"]:
             loc = mark.get("location", {})
@@ -215,6 +318,8 @@ def build_queue(reports, rows):
                         "id": row["id"], "before": row["text"], "protected": row["protected"], "marks": {}
                     })
                     item["marks"][mark["id"]] = mark["level"]
+                    if "declined" in mark:
+                        item.setdefault("declined", {})[mark["id"]] = mark["declined"]
 
     def order(item):
         return min(PRIORITY[v] for v in item["marks"].values()), item["id"]
@@ -223,15 +328,24 @@ def build_queue(reports, rows):
     for item in sorted(by_id.values(), key=order):
         levels = item["marks"].values()
         checks = []
-        if "引用他人" in levels or re.search(r"[\[［【]\d+[\]］】]", item["before"]):
-            checks.append("核实原引文及出处，保留引注")
-        if "相似" in levels:
+        hold = holds.get(item["id"]) or citation_reason(item["before"])
+        if hold == PENDING:
+            item["protected"] = hold
+            checks.append("先核查出处，缺引时检索并询问。明确不添加后仅改自写内容")
+        elif hold:
+            item["protected"] = hold
+            checks.append("原样保留整段、引文及出处，不参与降重或 AIGC 改写")
+        elif item["protected"]:
+            checks.append("原样保留，核对引文和文档结构")
+        if not item["protected"] and item.get("declined"):
+            checks.append("已选择不添加，按作者材料重组自写内容，保留原有引注、事实和术语")
+        elif not item["protected"] and "相似" in levels:
             checks.append("区分固定表达与借用论述")
-        if "重度疑似" in levels:
+        if not item["protected"] and "重度疑似" in levels:
             checks.append("核对证据和结论，删去重复解释")
         if re.search(r"(?:AI|模型|工具).{0,8}(?:辅助|参与编写|协助)", item["before"], re.I):
             checks.append("保留工具使用说明")
-        if re.search(r"演练|模拟|合成|计划|待复测|预测|估算", item["before"]):
+        if not item["protected"] and re.search(r"演练|模拟|合成|计划|待复测|预测|估算", item["before"]):
             checks.append("区分实测、设计与推断")
         item["checks"] = checks or ["轻度疑似，仅复核具体问题"]
         queue["protected" if item["protected"] else "review"].append(item)
@@ -251,7 +365,7 @@ def queue_markdown(queue):
             lines.append(f"| {item['id']} | {marks} | {'，'.join(item['checks'])} | {safe(snippet)} |")
         lines.append("")
     if protected:
-        lines += ["**受保护段落**　逐项检查引用、表格、代码或版式，不整段写入。", ""]
+        lines += ["**受保护段落**　引用及出处原样保留。即使同时标为疑似 AIGC，也不改写引用段。", ""]
         groups = {}
         for item in protected:
             groups.setdefault(item["protected"], []).append(str(item["id"]))
@@ -269,6 +383,9 @@ def markdown(reports, queue=None):
         key = TOTAL_AI if r["kind"] == "aigc" else TOTAL_SIM
         lines.append(f"- {key} **{r['metrics'].get(key, '未提取')}**")
     lines.append("")
+    for r in reports:
+        if r.get("references"):
+            lines.extend(reference_summary(r["references"], safe))
     if queue is not None:
         lines.extend(queue_markdown(queue))
     for r in reports:
@@ -303,6 +420,11 @@ def markdown(reports, queue=None):
         for m in r["marks"]:
             page = f"报告第 {m['page']} 页" if m["page"] else "HTML 原文段落"
             lines += [f"### {m['id']} · {m['level']} · {page}", ""]
+            if reason := quote_reason(m):
+                lines += [f"**原样保留**　{reason}。不为降低比例而修改引文、引注或出处。", ""]
+            elif m.get("declined"):
+                evidence = safe(m["declined"]["author_evidence"])
+                lines += [f"**不添加**　自写依据为{evidence}。整段能否修订以复核队列为准。", ""]
             if m["section"]:
                 lines += [f"所在节　{safe(m['section'])}", ""]
             if m.get("repeated") is not None:
@@ -331,11 +453,17 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("reports", type=Path, nargs="+")
     parser.add_argument("--draft", type=Path, help="可选，送检版 DOCX、TXT 或 MD")
+    parser.add_argument("--declined", type=Path, help="用户明确不添加且有作者自写依据的查重标注 JSON 数组")
     parser.add_argument("--out", type=Path, help="新建私有目录，保存清单和可选段落复核队列")
     args = parser.parse_args()
     try:
         rows = read_draft(args.draft) if args.draft else None
-        reports = collect(args.reports, args.draft, rows=rows)
+        decisions = None
+        if args.declined:
+            decisions = json.loads(args.declined.read_text(encoding="utf-8-sig"))
+            if decisions is None:
+                raise ValueError("“不添加”记录不能为空。")
+        reports = collect(args.reports, args.draft, rows=rows, declined=decisions)
         queue = build_queue(reports, rows) if rows is not None else None
         doc = markdown(reports, queue)
         if args.out:

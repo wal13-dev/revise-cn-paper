@@ -22,12 +22,46 @@ LOCKED = re.compile(
     r"|[≥≤<>±≠≈=⁰¹²³⁴⁵⁶⁷⁸⁹₀-₉]|[一二三四五六七八九十百千万两]+(?:次|帧|秒|组|天|人|件|张|条|个|倍|元)"
 )
 QUALIFIERS = re.compile(r"尚未|未能|不能|无法|未|无|不|仅|待[验证核复测确认]+|模拟|仿真|假设|预计|计划|实测|显著|证明|可能|建议")
-PROTECTED_STYLE = re.compile(r"Heading|Title|Caption|TOC|Footnote|Bibliog|Code|标题|题注|目录|参考文献", re.I)
+PROTECTED_STYLE = re.compile(r"Heading|Title|Caption|TOC|Code|标题|题注|目录", re.I)
+CITATION_STYLE = re.compile(r"Citation|Bibliog|Footnote|Endnote|Quote|引文|引用|参考文献|脚注|尾注", re.I)
+NUMBERED_CITATION = re.compile(
+    r"[\[【〔]\s*[1-9]\d*(?:\s*[,、;–—~−-]\s*\d+)*\s*[\]】〕]|\[\^[^\]\n]+\]"
+)
+YEAR = r"(?:1[5-9]|20)\d{2}[a-z]?"
+AUTHOR_YEAR = re.compile(
+    # Parenthetical references, including multiple authors and page locators.
+    rf"\(\s*[A-Za-z\u4e00-\u9fff][^()。！？\n]{{0,76}}?[,\s]\s*{YEAR}(?=[,;:)\s])"
+    # Narrative references. Avoid treating a bare date in parentheses as a citation.
+    rf"|(?:[A-Z][A-Za-z'’\-]+|et al\.?|等)\s*\(\s*{YEAR}\s*\)"
+    rf"|[\u4e00-\u9fff]{{2,8}}\s*\(\s*{YEAR}\s*\)\s*(?:指出|提出|认为|发现|研究|表明|报道|分析|证实|将|对)"
+)
+ATTRIBUTED = re.compile(
+    r"(?:根据|据|参见|引自|摘自|出自|依据|参考)\s*《[^》\n]+》"
+    r"|《[^》\n]+》[^。！？\n]{0,16}(?:指出|记载|规定|提出|显示|认为|表明|提到|写道)"
+    r"|(?:指出|提出|认为|写道|记载|原文|引文|引自|文献所述)\s*[:，,]?\s*[“「『\"]"
+    r"|^\s*>\s+"
+)
+REFERENCES = re.compile(
+    r"(?:\d+(?:\.\d+)*[.、]?|[一二三四五六七八九十]+、)?"
+    r"(?:参考文献(?:\(references\))?|参考资料|references|bibliography):?", re.I
+)
 STANDALONE_LABEL = re.compile(
     r"(?:中文|英文)?摘要|abstract|目录|致谢|附录|关键词|学号|姓名|班级|专业|指导教师|"
     r"(?:实习|课程设计|实验)(?:报告|任务书|要求)", re.I)
 MONOSPACE = {"consolas", "courier new", "courier", "menlo", "monaco", "cascadia mono", "source code pro"}
 NS_SPACE = "{http://www.w3.org/XML/1998/namespace}space"
+
+
+def citation_reason(text):
+    """An inline citation protects its entire paragraph, not just its reference number."""
+    value = unicodedata.normalize("NFKC", text)
+    if NUMBERED_CITATION.search(value) or AUTHOR_YEAR.search(value) or ATTRIBUTED.search(value):
+        return "文献引用"
+    return ""
+
+
+def references_heading(text):
+    return REFERENCES.fullmatch(normalize(text).strip("#*"))
 
 
 def load_docx(path):
@@ -78,6 +112,12 @@ def code_line(p, text):
 
 
 def protected(p, text):
+    if reason := citation_reason(text):
+        return reason
+    if any(CITATION_STYLE.search(n.get(W + "val", "")) for n in p.iter(W + "pStyle", W + "rStyle")):
+        return "引文或注释样式"
+    if next(p.iter(W + "footnoteReference", W + "endnoteReference"), None) is not None:
+        return "脚注或尾注"
     if any(a.tag != W + "body" and a.tag != W + "document" for a in p.iterancestors()):
         return "表格或嵌套段落"
     if any(n.tag not in (W + "pPr", W + "r") for n in p):
@@ -134,7 +174,7 @@ def paragraphs(tree):
     assignment = assignment_range(tree)
     for number, p in enumerate(tree.iter(W + "p"), 1):
         text = paragraph_text(p)
-        if re.fullmatch(r"(?:\d+[.．]?)?(参考文献|references)", re.sub(r"\s", "", text), re.I):
+        if references_heading(text):
             in_references = True
         reason = "参考文献及后置部分" if in_references else protected(p, text)
         if number in assignment:
@@ -156,8 +196,16 @@ def read_draft(path):
     if ext in (".txt", ".md"):
         if path.stat().st_size > 16 * 1024**2:
             raise ValueError("文本过大。")
-        return [{"id": n, "text": line, "protected": ""} for n, line in
-                enumerate(path.read_text(encoding="utf-8-sig").splitlines(), 1) if line.strip()]
+        rows = []
+        in_references = False
+        for n, line in enumerate(path.read_text(encoding="utf-8-sig").splitlines(), 1):
+            if not line.strip():
+                continue
+            if references_heading(line):
+                in_references = True
+            reason = "参考文献及后置部分" if in_references else citation_reason(line)
+            rows.append({"id": n, "text": line, "protected": reason})
+        return rows
     raise ValueError("原稿须为 DOCX 或 UTF-8 的 TXT、MD。")
 
 
@@ -195,13 +243,55 @@ class Index:
                 "protected": [r["id"] for r in rows if r["protected"]]}
 
 
-def apply_plan(source, plan, destination):
+def declined_for_revision(record, mark, paragraph, before):
+    """Require an explicit decision and independent evidence for this exact passage."""
+    return (isinstance(record, dict)
+            and record.get("decision") == "不添加"
+            and record.get("mark") == mark and re.fullmatch(r"S[1-9]\d*", mark) is not None
+            and type(record.get("id")) is int and record["id"] == paragraph
+            and record.get("before") == before
+            and isinstance(record.get("author_evidence"), str)
+            and bool(record["author_evidence"].strip()))
+
+
+def queue_permissions(queue):
+    """Accept only explicitly reviewed rows. Detect stale and conflicting queue records."""
+    if not isinstance(queue, dict) or not all(isinstance(queue.get(k), list) for k in ("review", "protected")):
+        raise ValueError("复核队列须含 review 和 protected 数组。")
+    seen, allowed = set(), {}
+    for group in ("review", "protected"):
+        for item in queue[group]:
+            if not isinstance(item, dict) or type(item.get("id")) is not int or item["id"] < 1:
+                raise ValueError("复核队列段号无效。")
+            key = item["id"]
+            if key in seen:
+                raise ValueError(f"复核队列第 {key} 段重复或保护状态冲突。")
+            seen.add(key)
+            if group == "protected" or item.get("protected") != "":
+                continue
+            marks = item.get("marks")
+            decisions = item.get("declined", {})
+            before = item.get("before")
+            if (not isinstance(marks, dict) or not marks or not isinstance(before, str)
+                    or not isinstance(decisions, dict)):
+                continue
+            # A simultaneous AIGC mark must never unlock an unresolved similarity.
+            if all(isinstance(mark, str) and (
+                    (re.fullmatch(r"A[1-9]\d*", mark) and level in ("重度疑似", "轻度疑似"))
+                    or (level == "相似" and declined_for_revision(decisions.get(mark), mark, key, before)))
+                    for mark, level in marks.items()):
+                allowed[key] = before
+    return allowed
+
+
+def apply_plan(source, plan, destination, *, queue=None):
     if source.suffix.lower() != ".docx" or destination.suffix.lower() != ".docx":
         raise ValueError("只向新的 DOCX 副本写入。")
     if not isinstance(plan, list) or not plan:
         raise ValueError("修改清单须为非空 JSON 数组。")
     if destination.exists():
         raise ValueError("输出已存在。请使用新文件名。")
+    allowed = queue_permissions(queue) if queue is not None else None
     tree = load_docx(source)
     table = {row["id"]: (row, p) for row, p in paragraphs(tree)}
     expected = {}
@@ -214,10 +304,15 @@ def apply_plan(source, plan, destination):
         row, p = table[key]
         if row["protected"]:
             raise ValueError(f"第 {key} 段受保护，{row['protected']}。")
+        if allowed is not None and allowed.get(key) != row["text"]:
+            raise ValueError(f"第 {key} 段受保护、未列入可修改队列或原文已变更。")
         if not isinstance(after, str) or not after.strip() or re.search(r"[\x00-\x1f\u200b-\u200f\ufeff]", after):
             raise ValueError(f"第 {key} 段新文为空或含控制字符。")
         if not row["text"].strip() or before != row["text"] or before == after:
             raise ValueError(f"第 {key} 段原文不符、为空或没有修改。")
+        if citation_reason(after) or references_heading(after):
+            raise ValueError(f"第 {key} 段含新增引文或参考文献标题。请先询问用户是否添加，"
+                             "获明确同意后用文档工具单独补引。")
         for regex, label in [(LOCKED, "数据、标识或引用"), (QUALIFIERS, "限定语")]:
             if regex.findall(before) != regex.findall(after):
                 raise ValueError(f"第 {key} 段{label}变化，请人工核对。")
@@ -250,14 +345,20 @@ def main():
     parser.add_argument("draft", type=Path)
     parser.add_argument("--ids", nargs="+", type=int, help="只列出指定位置")
     parser.add_argument("--plan", type=Path, help="完整段落的 JSON 修改清单")
+    parser.add_argument("--queue", type=Path, help="对应检测报告的 queue.json，仅可写入复核通过的普通段落")
     parser.add_argument("--save", type=Path, help="新的 DOCX 路径")
     args = parser.parse_args()
-    if bool(args.plan) != bool(args.save) or (args.plan and args.ids):
+    if bool(args.plan) != bool(args.save) or (args.plan and args.ids) or (args.queue and not args.plan):
         parser.error("请使用 --ids 或同时提供 --plan 与 --save。")
     try:
         if args.plan:
             plan = json.loads(args.plan.read_text(encoding="utf-8-sig"))
-            print("已写入并核对段号", apply_plan(args.draft, plan, args.save))
+            queue = None
+            if args.queue:
+                queue = json.loads(args.queue.read_text(encoding="utf-8-sig"))
+                if queue is None:
+                    raise ValueError("复核队列为空。")
+            print("已写入并核对段号", apply_plan(args.draft, plan, args.save, queue=queue))
         else:
             for row in read_draft(args.draft):
                 if not args.ids or row["id"] in args.ids:

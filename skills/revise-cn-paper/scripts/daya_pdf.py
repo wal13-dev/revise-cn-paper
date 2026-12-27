@@ -156,6 +156,10 @@ def parse_pdf(data):
             if filters:
                 report["scope"] += "，过滤操作 " + (filters[1].strip() or "未注明")
         read_basis(pdf, report, first, ai)
+        palette = AI_COLORS if ai else SIM_COLORS.copy()
+        if not ai and "绿色文字表示自引" in normalize(pdf[-1].get_text()):
+            # Match familiar PDF greens only when this PDF explicitly defines them.
+            palette.update({0x008000: "自引", 0x00FF00: "自引"})
         boundary = "原文内容" if ai else "全文对比"
         section = ""
         for page in pdf:
@@ -168,7 +172,7 @@ def parse_pdf(data):
                     continue
                 report["_body"] = True
                 start_y = cutoff[3]
-            section = body_regions(report, page, start_y, AI_COLORS if ai else SIM_COLORS, section)
+            section = body_regions(report, page, start_y, palette, section)
         if (TOTAL_AI if ai else TOTAL_SIM) not in report["metrics"]:
             report["warnings"].append("未可靠读出全文指标，请核对报告首页。")
         if ai and any(s["level"] == "未识别" for s in report["segments"]):
